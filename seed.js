@@ -9,6 +9,10 @@
  *
  * Reads the multi-doc YAML, extracts spec.versions[] from each CommunityTool,
  * and POSTs each version row to the OCTools Stats API.
+ *
+ * Refuses (exit 2, nothing written) when a row to seed carries an inline deployYAML: the
+ * API has no such field, so storefronts syncing it would install the row's deployURL (or
+ * generated manifests) instead of what the storefront's CI checked.
  */
 
 const fs = require('fs');
@@ -25,6 +29,15 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** "<tool> <version>" of each row to seed (TOOL, when set) that has a non-blank deployYAML. */
+function inlineManifestRows(docs) {
+  return docs
+    .filter(doc => doc && doc.kind === 'CommunityTool' && (!ONLY_TOOL || doc.metadata?.name === ONLY_TOOL))
+    .flatMap(doc => (doc.spec?.versions || [])
+      .filter(v => typeof v?.deployYAML === 'string' && v.deployYAML.trim())
+      .map(v => `${doc.metadata?.name} ${v.version}`));
+}
+
 async function main() {
   if (!TOKEN && !process.env.DRY_RUN) {
     console.error('ADMIN_TOKEN is required (the Worker secret); use DRY_RUN=1 to preview.');
@@ -34,6 +47,11 @@ async function main() {
   const raw = fs.readFileSync(CATALOG_PATH, 'utf-8');
 
   const docs = yaml.loadAll(raw);
+  const inline = inlineManifestRows(docs);
+  if (inline.length) {
+    console.error(`Refusing to seed rows with an inline deployYAML (the API can't carry it): ${inline.join(', ')}`);
+    process.exit(2);
+  }
   let total = 0;
   let success = 0;
   let failed = 0;
