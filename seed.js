@@ -8,7 +8,11 @@
  *   DRY_RUN=1 node seed.js            # print the rows, write nothing
  *
  * Reads the multi-doc YAML, extracts spec.versions[] from each CommunityTool,
- * and POSTs each version row to the OCTools Stats API.
+ * and POSTs each version row to the OCTools Stats API. A row's deployURL and deploySHA256
+ * are sent as deployUrl and deploySha256 (the API needs schema v7 for the sha).
+ *
+ * A row whose sha the API doesn't echo back (a worker older than 1.4 drops it) counts as
+ * failed, so the run exits 1 instead of reporting success.
  *
  * Refuses (exit 2, nothing written) when a row to seed carries an inline deployYAML: the
  * API has no such field, so storefronts syncing it would install the row's deployURL (or
@@ -92,6 +96,8 @@ async function main() {
         image: v.image,
         gitRef: v.gitRef || null,
         deployUrl: v.deployURL || v.deployUrl || null, // catalog spells it deployURL
+        // sha256 of the bytes at deployURL; sent with every row, so null clears a stale one.
+        deploySha256: v.deploySHA256 || v.deploySha256 || null,
         category,
         description,
         displayName,
@@ -104,7 +110,7 @@ async function main() {
       };
 
       if (DRY_RUN) {
-        console.log(`  (dry run) ${JSON.stringify({ toolId, version: payload.version, openshift: payload.openshift, image: payload.image, gitRef: payload.gitRef, minStorefront: payload.minStorefront, security: security ? 'declared' : 'none' })}`);
+        console.log(`  (dry run) ${JSON.stringify({ toolId, version: payload.version, openshift: payload.openshift, image: payload.image, gitRef: payload.gitRef, deployUrl: payload.deployUrl, deploySha256: payload.deploySha256, minStorefront: payload.minStorefront, security: security ? 'declared' : 'none' })}`);
         continue;
       }
 
@@ -122,7 +128,13 @@ async function main() {
         });
 
         const body = await res.json();
-        if (res.ok) {
+        // The worker (1.4+) echoes the stored sha. An older worker drops the field and still
+        // answers 200, so a missing or different sha counts as a failure (exit 1).
+        const storedSha = res.ok ? (body.deploySha256 ?? null) : null;
+        if (res.ok && storedSha !== payload.deploySha256) {
+          failed++;
+          console.error(`  ✗ ${payload.version} ocp${payload.openshift}: sent deploySha256 ${payload.deploySha256}, the API stored ${storedSha} (is the worker older than 1.4?)`);
+        } else if (res.ok) {
           success++;
           console.log(`  ✓ ${payload.version} ocp${payload.openshift}`);
         } else {

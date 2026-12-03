@@ -54,6 +54,8 @@ function errorResponse(status: number, message: string): Response {
 }
 
 const SHA256_RE = /^[a-f0-9]{64}$/i;
+/** A deploy manifest's sha256: lowercase hex only, the form sha256sum prints and the catalog uses. */
+const DEPLOY_SHA256_RE = /^[a-f0-9]{64}$/;
 /** Catalog ids are Kubernetes names (DNS-1123 labels), e.g. oct-baremetal. */
 const TOOL_ID_RE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const SEMVER_RE = /^v?\d+\.\d+\.\d+$/;
@@ -78,6 +80,49 @@ function securityJson(v: unknown): string | null | undefined | { error: string }
   const text = JSON.stringify(v);
   if (text.length > SECURITY_MAX_BYTES) return { error: `security is larger than ${SECURITY_MAX_BYTES} bytes` };
   return text;
+}
+
+/**
+ * deploySha256 from seed.js: undefined when absent (keep the stored value), null to clear,
+ * the hash, or an error message. Only lowercase 64-hex is accepted, so stored values
+ * compare byte for byte with what a client computes.
+ */
+function deploySha256Value(v: unknown): string | null | undefined | { error: string } {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (typeof v !== 'string' || !DEPLOY_SHA256_RE.test(v)) {
+    return { error: 'deploySha256 must be 64 lowercase hex characters or null' };
+  }
+  return v;
+}
+
+/**
+ * The manifest URL and its sha256 as clients must take them: as a pair. A sha is
+ * emitted only next to its URL; a URL without a sha (rows seeded before v7, or tools
+ * that don't pin) is emitted alone.
+ */
+function deployPair(url: string | null, sha: string | null | undefined): { deployUrl: string | null; deploySHA256: string | null } {
+  return { deployUrl: url || null, deploySHA256: url && sha ? sha : null };
+}
+
+/**
+ * Reads a JSON object body. Each listed field must be a string, null or absent, so the
+ * handlers' `body.x?.trim()` can't throw (a 500) on a number or an object. Returns the
+ * body, or the message for a 400.
+ */
+async function readJsonBody<T>(request: Request, stringFields: readonly string[]): Promise<T | string> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return 'Invalid JSON body';
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'The body must be a JSON object';
+  for (const name of stringFields) {
+    const v = (body as Record<string, unknown>)[name];
+    if (v !== undefined && v !== null && typeof v !== 'string') return `${name} must be a string`;
+  }
+  return body as T;
 }
 
 function parseJsonColumn(text: string | null): unknown {
@@ -190,6 +235,7 @@ interface ToolVersionRow {
   image: string;
   git_ref: string | null;
   deploy_url: string | null;
+  deploy_sha256?: string | null;
   min_storefront?: string | null;
   security?: string | null;
   updated_at: string;
@@ -202,6 +248,8 @@ interface VersionEntry {
   image: string;
   gitRef: string | null;
   deployUrl: string | null;
+  /** sha256 of the bytes at deployUrl; null when the row has no URL or isn't pinned. */
+  deploySHA256: string | null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -229,7 +277,7 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
     .all<{ tool_id: string; rating_count: number; rating_avg: number }>();
 
   const versionRows = await db
-    .prepare('SELECT tool_id, version, channel, openshift, image, git_ref, deploy_url, min_storefront, security FROM tool_versions ORDER BY tool_id, version')
+    .prepare('SELECT tool_id, version, channel, openshift, image, git_ref, deploy_url, deploy_sha256, min_storefront, security FROM tool_versions ORDER BY tool_id, version, openshift')
     .all<ToolVersionRow>();
 
   interface CatalogToolEntry {
@@ -270,8 +318,12 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
     }
   }
 
-  // Group versions by (tool_id, version, channel) and collect openshift into arrays
-  const versionsByTool = new Map<string, Map<string, { version: string; channel: string; openshift: string[]; image: string; gitRef: string | null; deployUrl: string | null; minStorefront: string | null; security: unknown }>>();
+  // Group versions by (tool_id, version, channel) and collect openshift into arrays.
+  // The first row of a group supplies the per-version fields: the first openshift in the
+  // ORDER BY's string order (so "4.10" sorts before "4.9"). deployUrl and deploySHA256
+  // both come from that one row, so they always pair even if the minors' rows were seeded
+  // with different manifests; the version then publishes that row's pair for all minors.
+  const versionsByTool = new Map<string, Map<string, { version: string; channel: string; openshift: string[]; image: string; gitRef: string | null; deployUrl: string | null; deploySHA256: string | null; minStorefront: string | null; security: unknown }>>();
   for (const row of versionRows.results) {
     if (!versionsByTool.has(row.tool_id)) {
       versionsByTool.set(row.tool_id, new Map());
@@ -288,7 +340,7 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
         openshift: [row.openshift],
         image: row.image,
         gitRef: row.git_ref,
-        deployUrl: row.deploy_url,
+        ...deployPair(row.deploy_url, row.deploy_sha256),
         minStorefront: row.min_storefront || null,
         security: parseJsonColumn(row.security || null),
       });
@@ -311,6 +363,7 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
           image: v.image,
           ...(v.gitRef ? { gitRef: v.gitRef } : {}),
           ...(v.deployUrl ? { deployUrl: v.deployUrl } : {}),
+          ...(v.deployUrl && v.deploySHA256 ? { deploySHA256: v.deploySHA256 } : {}),
           ...(v.minStorefront ? { minStorefront: v.minStorefront } : {}),
           ...(v.security ? { security: v.security } : {}),
         }))
@@ -389,12 +442,8 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 }
 
 async function handlePostDownload(request: Request, db: D1Database): Promise<Response> {
-  let body: { toolId?: string; clusterHash?: string };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse(400, 'Invalid JSON body');
-  }
+  const body = await readJsonBody<{ toolId?: string; clusterHash?: string }>(request, ['toolId', 'clusterHash']);
+  if (typeof body === 'string') return errorResponse(400, body);
 
   const toolId = body.toolId?.trim();
   if (!toolId || !TOOL_ID_RE.test(toolId)) {
@@ -433,12 +482,8 @@ async function handlePostDownload(request: Request, db: D1Database): Promise<Res
 }
 
 async function handlePostRating(request: Request, db: D1Database): Promise<Response> {
-  let body: { toolId?: string; clusterHash?: string; stars?: number };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse(400, 'Invalid JSON body');
-  }
+  const body = await readJsonBody<{ toolId?: string; clusterHash?: string; stars?: number }>(request, ['toolId', 'clusterHash']);
+  if (typeof body === 'string') return errorResponse(400, body);
 
   const toolId = body.toolId?.trim();
   const clusterHash = body.clusterHash?.trim();
@@ -471,12 +516,8 @@ async function handlePostRating(request: Request, db: D1Database): Promise<Respo
 }
 
 async function handleDeleteRating(request: Request, db: D1Database): Promise<Response> {
-  let body: { toolId?: string; clusterHash?: string };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse(400, 'Invalid JSON body');
-  }
+  const body = await readJsonBody<{ toolId?: string; clusterHash?: string }>(request, ['toolId', 'clusterHash']);
+  if (typeof body === 'string') return errorResponse(400, body);
 
   const toolId = body.toolId?.trim();
   const clusterHash = body.clusterHash?.trim();
@@ -502,7 +543,7 @@ async function handleDeleteRating(request: Request, db: D1Database): Promise<Res
 
 async function handleGetVersions(db: D1Database): Promise<Response> {
   const rows = await db
-    .prepare('SELECT tool_id, version, channel, openshift, image, git_ref, deploy_url, updated_at FROM tool_versions ORDER BY tool_id, version')
+    .prepare('SELECT tool_id, version, channel, openshift, image, git_ref, deploy_url, deploy_sha256, updated_at FROM tool_versions ORDER BY tool_id, version')
     .all<ToolVersionRow>();
 
   const versions: Record<string, VersionEntry[]> = {};
@@ -516,7 +557,7 @@ async function handleGetVersions(db: D1Database): Promise<Response> {
       openshift: row.openshift,
       image: row.image,
       gitRef: row.git_ref,
-      deployUrl: row.deploy_url,
+      ...deployPair(row.deploy_url, row.deploy_sha256),
     });
   }
 
@@ -525,7 +566,7 @@ async function handleGetVersions(db: D1Database): Promise<Response> {
 
 async function handleGetVersionsByTool(db: D1Database, toolId: string): Promise<Response> {
   const rows = await db
-    .prepare('SELECT tool_id, version, channel, openshift, image, git_ref, deploy_url, updated_at FROM tool_versions WHERE tool_id = ? ORDER BY version')
+    .prepare('SELECT tool_id, version, channel, openshift, image, git_ref, deploy_url, deploy_sha256, updated_at FROM tool_versions WHERE tool_id = ? ORDER BY version')
     .bind(toolId)
     .all<ToolVersionRow>();
 
@@ -535,7 +576,7 @@ async function handleGetVersionsByTool(db: D1Database, toolId: string): Promise<
     openshift: row.openshift,
     image: row.image,
     gitRef: row.git_ref,
-    deployUrl: row.deploy_url,
+    ...deployPair(row.deploy_url, row.deploy_sha256),
   }));
 
   return json({ toolId, versions }, 200, 300);
@@ -550,7 +591,7 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
     return errorResponse(401, 'Unauthorized: invalid or missing admin token');
   }
 
-  let body: {
+  const body = await readJsonBody<{
     toolId?: string;
     version?: string;
     channel?: string;
@@ -558,6 +599,8 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
     image?: string;
     gitRef?: string;
     deployUrl?: string;
+    /** sha256 of the bytes at deployUrl (64 lowercase hex), or null to clear it. */
+    deploySha256?: unknown;
     category?: string;
     description?: string;
     displayName?: string;
@@ -569,12 +612,11 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
     security?: unknown;
     /** versions[].security of this row (object), or null to clear it. */
     versionSecurity?: unknown;
-  };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse(400, 'Invalid JSON body');
-  }
+  }>(request, [
+    'toolId', 'version', 'channel', 'openshift', 'image', 'gitRef', 'deployUrl',
+    'category', 'description', 'displayName', 'href', 'icon', 'git', 'minStorefront',
+  ]);
+  if (typeof body === 'string') return errorResponse(400, body);
 
   const toolId = body.toolId?.trim();
   const version = body.version?.trim();
@@ -592,6 +634,7 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   const minStorefront = body.minStorefront?.trim() || null;
   const security = securityJson(body.security);
   const versionSecurity = securityJson(body.versionSecurity);
+  const deploySha256 = deploySha256Value(body.deploySha256);
 
   if (!toolId || !TOOL_ID_RE.test(toolId)) {
     return errorResponse(400, 'Missing or invalid toolId (a DNS-1123 name such as oct-my-tool)');
@@ -601,6 +644,12 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   }
   for (const [name, v] of [['security', security], ['versionSecurity', versionSecurity]] as const) {
     if (v && typeof v === 'object') return errorResponse(400, `${name}: ${v.error}`);
+  }
+  if (deploySha256 && typeof deploySha256 === 'object') {
+    return errorResponse(400, deploySha256.error);
+  }
+  if (deploySha256 && !deployUrl) {
+    return errorResponse(400, 'deploySha256 needs a deployUrl: it is the sha256 of the bytes at that URL');
   }
   if (!version) {
     return errorResponse(400, 'Missing version');
@@ -615,19 +664,27 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   // Like the tool-level declaration: an object sets the row's security, null clears
   // it, and omitting versionSecurity leaves the stored value alone.
   const keepRowSecurity = body.versionSecurity === undefined;
-  await db
+  // deploySha256 works the same way, with one exception that keeps the pair honest: an
+  // omitted sha is kept only while deploy_url is unchanged. A stored sha is the hash of
+  // the old URL's bytes, so a new URL (or none) without a sha clears it.
+  const keepDeploySha = deploySha256 === undefined;
+  const stored = await db
     .prepare(
-      `INSERT INTO tool_versions (tool_id, version, channel, openshift, image, git_ref, deploy_url, min_storefront, security, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      `INSERT INTO tool_versions (tool_id, version, channel, openshift, image, git_ref, deploy_url, deploy_sha256, min_storefront, security, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
        ON CONFLICT(tool_id, version, openshift)
        DO UPDATE SET channel = excluded.channel, image = excluded.image,
                      git_ref = excluded.git_ref, deploy_url = excluded.deploy_url,
+                     deploy_sha256 = ${keepDeploySha
+                       ? 'CASE WHEN tool_versions.deploy_url IS excluded.deploy_url THEN tool_versions.deploy_sha256 ELSE NULL END'
+                       : 'excluded.deploy_sha256'},
                      min_storefront = excluded.min_storefront,
                      security = ${keepRowSecurity ? 'tool_versions.security' : 'excluded.security'},
-                     updated_at = datetime('now')`
+                     updated_at = datetime('now')
+       RETURNING deploy_sha256`
     )
-    .bind(toolId, version, channel, openshift, image, gitRef, deployUrl, minStorefront, (versionSecurity as string | null | undefined) ?? null)
-    .run();
+    .bind(toolId, version, channel, openshift, image, gitRef, deployUrl, (deploySha256 as string | null | undefined) ?? null, minStorefront, (versionSecurity as string | null | undefined) ?? null)
+    .first<{ deploy_sha256: string | null }>();
 
   // The tool-level declaration is replaced whenever seed.js sends the field
   // (an object sets it, null clears it); omitting the field leaves it alone.
@@ -659,7 +716,9 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
       .run();
   }
 
-  return json({ ok: true, toolId, version, openshift });
+  // deploySha256 is the value now stored, so seed.js can tell a sha was kept (and that
+  // it isn't talking to a worker older than 1.4, which drops the field).
+  return json({ ok: true, toolId, version, openshift, deploySha256: stored?.deploy_sha256 ?? null });
 }
 
 /* ------------------------------------------------------------------ */
@@ -687,7 +746,7 @@ export default {
 
     // Health check
     if (pathname === '/health' && method === 'GET') {
-      return json({ ok: true, version: '1.3.0' });
+      return json({ ok: true, version: '1.4.0' });
     }
 
     // GET stats (read-only, cached)
