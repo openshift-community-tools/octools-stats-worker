@@ -62,6 +62,82 @@ const SEMVER_RE = /^v?\d+\.\d+\.\d+$/;
 /** Same cap the storefront applies to unknown declaration keys. */
 const SECURITY_MAX_BYTES = 16 * 1024;
 
+/* spec.upstream: the same rules as the storefront (parseUpstream and isHttpsUrl in
+ * src/utils/parse-tools.ts, step 7b of scripts/validate-catalog.sh). Keep them in step. */
+
+/** Longest spec.upstream.author, in code points (the storefront's UPSTREAM_AUTHOR_MAX). */
+const UPSTREAM_AUTHOR_MAX = 100;
+const UPSTREAM_KEYS = ['git', 'author', 'issues'];
+/**
+ * Characters an author may not contain: controls (C0, DEL, C1) and invisible format
+ * characters (soft hyphen, Arabic and Syriac format marks, the Mongolian vowel separator,
+ * zero-width characters, bidi embeddings, overrides and isolates, word joiners, the BOM,
+ * interlinear annotation, and tag characters), which can disguise or reorder what a tile
+ * shows. A copy of the storefront's HIDDEN_CHARS.
+ */
+const HIDDEN_CHARS = /[\u0000-\u001f\u007f-\u009f\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]|\udb40[\udc01\udc20-\udc7f]/;
+
+/** Length in code points (a character outside the BMP counts once). */
+const codePoints = (s: string) => s.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '_').length;
+
+/**
+ * An https URL with a host and no credentials, without surrounding whitespace (the
+ * storefront's isHttpsUrl; validate-catalog.sh also refuses the whitespace).
+ */
+function isHttpsUrl(v: unknown): v is string {
+  if (typeof v !== 'string' || v !== v.trim()) return false;
+  try {
+    const u = new URL(v);
+    return u.protocol === 'https:' && Boolean(u.hostname) && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * spec.upstream checked and in its stored form `{ git, author, issues }` (author trimmed,
+ * keys in that order), or the reason it is refused.
+ */
+function checkUpstream(v: unknown): { git: string; author: string; issues: string } | { error: string } {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) {
+    return { error: 'upstream must be an object with git, author and issues, or null' };
+  }
+  const o = v as Record<string, unknown>;
+  const extra = Object.keys(o).filter((k) => !UPSTREAM_KEYS.includes(k));
+  if (extra.length) return { error: `upstream has unknown keys: ${extra.sort().join(', ')} (only git, author, issues)` };
+  for (const key of ['git', 'issues'] as const) {
+    if (!isHttpsUrl(o[key])) return { error: `upstream.${key} must be an https URL with a host and no credentials` };
+  }
+  const author = typeof o.author === 'string' ? o.author : '';
+  const name = author.trim();
+  if (!name || codePoints(name) > UPSTREAM_AUTHOR_MAX || HIDDEN_CHARS.test(author)) {
+    return { error: `upstream.author must be a name of 1 to ${UPSTREAM_AUTHOR_MAX} characters, without control or invisible formatting characters` };
+  }
+  return { git: o.git as string, author: name, issues: o.issues as string };
+}
+
+/**
+ * spec.upstream from seed.js, stored as JSON text: undefined when absent (keep the stored
+ * value), null to clear, the JSON, or the message for a 400.
+ */
+function upstreamJson(v: unknown): string | null | undefined | { error: string } {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  const up = checkUpstream(v);
+  return 'error' in up ? up : JSON.stringify(up);
+}
+
+/**
+ * A stored upstream column as the API serves it. It is checked again, so a value written
+ * to D1 by hand that the storefront would drop is never served.
+ */
+function storedUpstream(text: string | null | undefined): { git: string; author: string; issues: string } | undefined {
+  const v = parseJsonColumn(text ?? null);
+  if (v === undefined) return undefined;
+  const up = checkUpstream(v);
+  return 'error' in up ? undefined : up;
+}
+
 /** True when toolId is well-formed and has at least one published version row. */
 async function isKnownTool(db: D1Database, toolId: string): Promise<boolean> {
   if (!TOOL_ID_RE.test(toolId)) return false;
@@ -263,8 +339,8 @@ interface VersionEntry {
  */
 async function handleGetCatalog(db: D1Database): Promise<Response> {
   const statsRows = await db
-    .prepare('SELECT tool_id, downloads, category, description, display_name, href, icon, git, security FROM tools_stats')
-    .all<{ tool_id: string; downloads: number; category: string | null; description: string | null; display_name: string | null; href: string | null; icon: string | null; git: string | null; security: string | null }>();
+    .prepare('SELECT tool_id, downloads, category, description, display_name, href, icon, git, security, upstream FROM tools_stats')
+    .all<{ tool_id: string; downloads: number; category: string | null; description: string | null; display_name: string | null; href: string | null; icon: string | null; git: string | null; security: string | null; upstream: string | null }>();
 
   const ratingRows = await db
     .prepare(
@@ -291,6 +367,8 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
     icon: string | null;
     git: string | null;
     security?: unknown;
+    /** spec.upstream: a packaged upstream project's repository, author and issues URL. */
+    upstream?: { git: string; author: string; issues: string };
   }
   const toolMap = new Map<string, CatalogToolEntry>();
   for (const row of statsRows.results) {
@@ -303,6 +381,7 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
       icon: row.icon || null,
       git: row.git || null,
       security: parseJsonColumn(row.security),
+      upstream: storedUpstream(row.upstream),
     });
   }
   for (const row of ratingRows.results) {
@@ -379,6 +458,7 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
       ...(data.icon ? { icon: data.icon } : {}),
       ...(data.git ? { git: data.git } : {}),
       ...(data.security ? { security: data.security } : {}),
+      ...(data.upstream ? { upstream: data.upstream } : {}),
       downloads: data.downloads,
       rating: {
         average: data.ratingAvg,
@@ -612,6 +692,8 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
     security?: unknown;
     /** versions[].security of this row (object), or null to clear it. */
     versionSecurity?: unknown;
+    /** spec.upstream of the tool ({ git, author, issues }), or null to clear it. */
+    upstream?: unknown;
   }>(request, [
     'toolId', 'version', 'channel', 'openshift', 'image', 'gitRef', 'deployUrl',
     'category', 'description', 'displayName', 'href', 'icon', 'git', 'minStorefront',
@@ -635,6 +717,7 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   const security = securityJson(body.security);
   const versionSecurity = securityJson(body.versionSecurity);
   const deploySha256 = deploySha256Value(body.deploySha256);
+  const upstream = upstreamJson(body.upstream);
 
   if (!toolId || !TOOL_ID_RE.test(toolId)) {
     return errorResponse(400, 'Missing or invalid toolId (a DNS-1123 name such as oct-my-tool)');
@@ -644,6 +727,10 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   }
   for (const [name, v] of [['security', security], ['versionSecurity', versionSecurity]] as const) {
     if (v && typeof v === 'object') return errorResponse(400, `${name}: ${v.error}`);
+  }
+  // Checked before anything is written, like every field: an invalid upstream changes nothing.
+  if (upstream && typeof upstream === 'object') {
+    return errorResponse(400, upstream.error);
   }
   if (deploySha256 && typeof deploySha256 === 'object') {
     return errorResponse(400, deploySha256.error);
@@ -698,6 +785,24 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
       .run();
   }
 
+  // spec.upstream works the same way: an object sets it, null clears it, and omitting the
+  // field leaves it alone. The stored value is echoed either way.
+  let upstreamText: string | null;
+  if (upstream !== undefined) {
+    const row = await db
+      .prepare(
+        `INSERT INTO tools_stats (tool_id, downloads, upstream) VALUES (?, 0, ?)
+         ON CONFLICT(tool_id) DO UPDATE SET upstream = excluded.upstream
+         RETURNING upstream`
+      )
+      .bind(toolId, upstream as string | null)
+      .first<{ upstream: string | null }>();
+    upstreamText = row?.upstream ?? null;
+  } else {
+    const row = await db.prepare('SELECT upstream FROM tools_stats WHERE tool_id = ?').bind(toolId).first<{ upstream: string | null }>();
+    upstreamText = row?.upstream ?? null;
+  }
+
   const hasMetadata = category || description || displayName || href || icon || git;
   if (hasMetadata) {
     await db
@@ -716,9 +821,14 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
       .run();
   }
 
-  // deploySha256 is the value now stored, so seed.js can tell a sha was kept (and that
-  // it isn't talking to a worker older than 1.4, which drops the field).
-  return json({ ok: true, toolId, version, openshift, deploySha256: stored?.deploy_sha256 ?? null });
+  // deploySha256 and upstream are the values now stored, so seed.js can tell they were
+  // kept (and that it isn't talking to an older worker, which drops the fields: 1.4 for
+  // the sha, 1.5 for upstream). upstream is null when the tool has none.
+  return json({
+    ok: true, toolId, version, openshift,
+    deploySha256: stored?.deploy_sha256 ?? null,
+    upstream: storedUpstream(upstreamText) ?? null,
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -746,7 +856,7 @@ export default {
 
     // Health check
     if (pathname === '/health' && method === 'GET') {
-      return json({ ok: true, version: '1.4.0' });
+      return json({ ok: true, version: '1.5.0' });
     }
 
     // GET stats (read-only, cached)

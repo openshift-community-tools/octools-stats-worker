@@ -16,7 +16,7 @@ Cloudflare Worker behind **https://api.octools.net**: the public catalog API for
 | POST | `/v1/stats/download` | none, rate-limited | Count an install (storefront Add; known tools only). With `clusterHash` (storefront 1.6.1+) each cluster counts once per tool; without it every call counts |
 | POST / DELETE | `/v1/stats/rating` | none, rate-limited | Upsert / remove a rating (deduped by cluster hash; known tools only) |
 
-Version rows are keyed by `(toolId, version, openshift)`: **one row per OpenShift minor**, `openshift` is a single string and `image` is that minor's combined tag. Optional fields: `channel`, `gitRef`, `deployUrl`, `deploySha256` (see below), `minStorefront` (semver), `versionSecurity` (the row's `versions[].security`; like `security`, an object sets it, `null` clears it, omitting it leaves it unchanged), tile metadata (`category`, `description`, `displayName`, `href`, `icon`, `git`), and `security` (the tool's `spec.security`; an object sets it, `null` clears it, omitting it leaves it unchanged). Declarations are capped at 16 KB. `/v1/catalog` returns `security` per tool and `minStorefront` / `security` per version; storefronts older than 1.6 ignore them.
+Version rows are keyed by `(toolId, version, openshift)`: **one row per OpenShift minor**, `openshift` is a single string and `image` is that minor's combined tag (a packaged upstream project's rows name the upstream plugin image pinned, `registry/repo:tag@sha256:<digest>`). Optional fields: `channel`, `gitRef`, `deployUrl`, `deploySha256` (see below), `minStorefront` (semver), `versionSecurity` (the row's `versions[].security`; like `security`, an object sets it, `null` clears it, omitting it leaves it unchanged), tile metadata (`category`, `description`, `displayName`, `href`, `icon`, `git`), `security` (the tool's `spec.security`; an object sets it, `null` clears it, omitting it leaves it unchanged) and `upstream` (the tool's `spec.upstream`, see below). Declarations are capped at 16 KB. `/v1/catalog` returns `security` and `upstream` per tool and `minStorefront` / `security` per version; storefronts older than 1.6 ignore `security` and `minStorefront`, older than 1.9 `upstream`.
 
 **`deploySha256` (schema v7, worker 1.4)** is the sha256 of the bytes at the row's `deployUrl`, so a storefront can refuse a manifest that changed after the catalog was checked:
 - a 64-character **lowercase** hex string sets it; `null` clears it; any other value (uppercase, empty string, wrong length, non-string) gets 400, and so does a sha without a `deployUrl`;
@@ -25,6 +25,13 @@ Version rows are keyed by `(toolId, version, openshift)`: **one row per OpenShif
 `/v1/catalog` and `/v1/versions` emit it as `deploySHA256` (the catalog's spelling), next to `deployUrl`. **Clients must take the two as a pair:** a sha is only ever emitted with its URL; a URL without a sha means the row isn't pinned. `/v1/versions` returns one entry per row, so each pair is that row's. `/v1/catalog` groups the minors of a version into one entry and, as for `image`, `gitRef` and `deployUrl`, takes the per-version fields from the first row of the group (the first `openshift` in string order, so `4.10` comes before `4.9`), so the URL and sha always come from the same row even if the minors' rows were seeded differently. **A version whose minors were seeded with different manifests publishes that first row's pair for all its minors:** the catalog has one bundle per version (D7), so give every minor's row the same `deployURL` and `deploySHA256`. Storefronts before 1.8 ignore `deploySHA256`.
 
 The POST response echoes the stored value as `deploySha256`.
+
+**`upstream` (schema v8, worker 1.5)** is the tool's `spec.upstream`: a packaged upstream project's repository, author and bug tracker, which storefront 1.9 shows on catalog tiles as "by <author> · Report an issue". It is stored per tool (`tools_stats.upstream`) and checked with the storefront's rules (`parseUpstream` in `src/utils/parse-tools.ts` and step 7b of `scripts/validate-catalog.sh`; keep the three in step):
+- an object with exactly `git`, `author` and `issues`, no other keys;
+- `git` and `issues`: https URLs with a host and no credentials (no `user@` or `user:password@`), without surrounding whitespace. `http:`, `javascript:` and anything else get 400;
+- `author`: a string of 1 to 100 code points once trimmed (a character outside the BMP counts once), with no control or invisible format characters anywhere in it: C0 and C1 controls, DEL, the soft hyphen, Arabic and Syriac format marks, the Mongolian vowel separator, zero-width characters, bidi embeddings, overrides and isolates, word joiners, the BOM, interlinear annotation characters and tag characters (`HIDDEN_CHARS`, a copy of the storefront's). It is stored trimmed.
+
+An object sets it, `null` clears it, and omitting the field leaves it unchanged, as for `security`; `seed.js` always sends it. An invalid value gets 400 before anything is written, so the row isn't stored either. The POST response echoes the stored value as `upstream` (`null` when the tool has none), whether or not the request sent one. `/v1/catalog` emits `upstream` only for tools that have one, and checks the stored value again, so a value written to D1 by hand that the storefront would drop is never served. Storefronts treat it as display-only: they show it only for catalog tools, and `yarn check-api` in the storefront compares it with the catalog.
 
 **Writes from storefronts are accepted only for known tools:** a `toolId` must be a DNS-1123 name with at least one published version row, otherwise downloads and ratings get 404. Seed a new tool's rows before announcing it, or its first downloads won't count (storefronts ignore the error).
 
@@ -39,7 +46,7 @@ curl -s https://api.octools.net/v1/versions/<tool-id>
 ```
 
 - `TOOL` limits the run to one tool; without it every catalog row is upserted (idempotent).
-- Catalog rows listing several minors are posted as one row per minor; the catalog's `deployURL` is sent as `deployUrl` and its `deploySHA256` as `deploySha256` (`null` when the row has none, which clears a stale one). The dry run prints both. A row whose sha the API doesn't echo back counts as failed (exit 1): a worker older than 1.4 answers 200 but drops the field.
+- Catalog rows listing several minors are posted as one row per minor; the catalog's `deployURL` is sent as `deployUrl` and its `deploySHA256` as `deploySha256` (`null` when the row has none, which clears a stale one). The tool's `spec.upstream` is sent with every row as `upstream`, as the catalog has it (`null` when it has none, which clears a stale one). The dry run prints all three. A row whose sha or upstream the API doesn't echo back counts as failed (exit 1): a worker older than 1.4 answers 200 but drops the sha, and one older than 1.5 drops the upstream (a tool without an upstream has nothing to lose and passes). A row the API refuses, for example an upstream with an `http:` URL, fails with the API's message, and nothing is written for it.
 - Rows with an inline `deployYAML` are refused (exit 2, nothing written): the API can't carry it.
 - Use `curl` to check results: Cloudflare rejects some default client user agents (Python `urllib` gets 403).
 
@@ -73,7 +80,7 @@ Nothing here touches production:
 ```bash
 npm ci
 # In order: a plain glob sorts schema-v2.sql before schema.sql.
-for f in schema.sql schema-v2.sql schema-v3.sql schema-v4.sql schema-v5.sql schema-v6.sql schema-v7.sql; do npx wrangler d1 execute octools-stats --local --file=$f; done
+for f in schema.sql schema-v2.sql schema-v3.sql schema-v4.sql schema-v5.sql schema-v6.sql schema-v7.sql schema-v8.sql; do npx wrangler d1 execute octools-stats --local --file=$f; done
 npx wrangler dev --local --var ADMIN_TOKEN:local-test-token
 curl -s localhost:8787/health
 ```
@@ -95,6 +102,21 @@ There is no test harness. Changes to `POST /v1/versions` and the version fields 
 | `OCTOOLS_API=http://localhost:8787 ADMIN_TOKEN=local-test-token TOOL=oct-storage-bench node seed.js` | all rows succeed; `/v1/catalog` shows `deploySHA256` on the rows whose catalog entry has one |
 | The same seed against a worker that drops the field (e.g. 1.3) | rows with a sha fail, exit 1 |
 | `DRY_RUN=1` with a catalog row carrying an inline `deployYAML` | refused, exit 2 |
+| `upstream` `{"git":"https://...","author":"Jane Example","issues":"https://.../issues"}` | 200, the response echoes it; `/v1/catalog` emits it on the tool |
+| Same tool again, `upstream` omitted | kept, and echoed |
+| `upstream` with `"author":"  Jane Example "` | 200, stored and echoed trimmed |
+| `upstream` with an author of 100 characters outside the BMP (e.g. emoji), or non-ASCII letters | 200 |
+| `upstream.git` or `issues` `http://...`, `javascript:alert(1)`, `https://user:pw@host/...`, `https://token@host/...`, `" https://..."` (leading space), `github.com/x` | 400, nothing written (a row with a new version isn't stored either, the stored upstream is unchanged) |
+| `upstream.author` with U+202E or U+2066 (bidi), U+200B (zero-width space), a leading U+FEFF (BOM), U+E0041 (tag character) or a newline | 400, nothing written |
+| `upstream.author` of 101 characters (ASCII, or outside the BMP); `""`; only spaces; missing; a number | 400, nothing written |
+| `upstream` with another key (`homepage`), without `issues`, `{}`, an array, a string, `false` | 400, nothing written |
+| `upstream: null` | cleared: echoed as `null`, `/v1/catalog` emits no `upstream`; a later row without the field echoes `null` |
+| `DRY_RUN=1 TOOL=<tool>` on a catalog whose tool has `spec.upstream` | every row prints `upstream` as the catalog has it (`null` for other tools) |
+| `seed.js` (no `TOOL`) against this worker, with one tool given a `spec.upstream` whose author has surrounding spaces | all rows succeed; `/v1/catalog` shows that tool's upstream, author trimmed, and no other tool's |
+| Re-seed that tool from a catalog without `spec.upstream` | cleared |
+| Seed a tool whose `spec.upstream.issues` is `http://...` | every row fails with the API's 400 message, exit 1; the stored upstream is unchanged |
+| The new `seed.js` against a 1.4 worker | tools without `spec.upstream` succeed; a tool with one fails every row ("is the worker older than 1.5?"), exit 1 |
+| The storefront's `apiProblems` (`scripts/check-api.ts`) on the local `/v1/catalog` after a full seed | no problems: the storefront parses the served upstream as the catalog's |
 
 ## Deploying
 
@@ -108,7 +130,7 @@ npx wrangler deploy
 
 ### Database migrations
 
-Schema files are applied in order: `schema.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql` (v4 adds the tile metadata columns `/v1/catalog` selects), `schema-v5.sql` (v5 adds the security and `min_storefront` columns that worker 1.2 selects), `schema-v6.sql` (v6 adds the `installs` table worker 1.3 uses to count each cluster once), `schema-v7.sql` (v7 adds `tool_versions.deploy_sha256`, which worker 1.4 selects). **Apply a migration before deploying code that needs it**, and record a restore point first:
+Schema files are applied in order: `schema.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql` (v4 adds the tile metadata columns `/v1/catalog` selects), `schema-v5.sql` (v5 adds the security and `min_storefront` columns that worker 1.2 selects), `schema-v6.sql` (v6 adds the `installs` table worker 1.3 uses to count each cluster once), `schema-v7.sql` (v7 adds `tool_versions.deploy_sha256`, which worker 1.4 selects), `schema-v8.sql` (v8 adds `tools_stats.upstream`, which worker 1.5 selects). **Apply a migration before deploying code that needs it**, and record a restore point first:
 
 ```bash
 npx wrangler d1 time-travel info octools-stats            # note the bookmark
@@ -142,6 +164,31 @@ curl -s https://api.octools.net/v1/catalog                # deploySHA256 on oct-
 ```
 
 v7 only adds a nullable column, so the 1.3 worker keeps working on it: if step 4 goes wrong, redeploy 1.3 without restoring the database. **Before rolling forward to 1.4 again:** 1.3 updates `deploy_url` but never touches `deploy_sha256`, so a seed run while 1.3 was live can leave a sha next to a URL it wasn't computed for, and 1.4 would emit that mismatched pair. If anything was seeded while 1.3 was live, run `npx wrangler d1 execute octools-stats --remote --command "UPDATE tool_versions SET deploy_sha256 = NULL"` before deploying 1.4, then re-seed every tool (no `TOOL`) with the new seed.js.
+
+#### Releasing v8 (worker 1.5, `upstream`)
+
+Worker 1.5 selects `tools_stats.upstream`, so `/v1/catalog` and `POST /v1/versions` fail until v8 is applied (installed storefronts sync from `/v1/catalog`). Apply v8 first:
+
+```bash
+# 1. Restore point
+npx wrangler d1 time-travel info octools-stats            # note the bookmark
+# 2. Apply v8
+npx wrangler d1 execute octools-stats --remote --file schema-v8.sql
+# 3. Verify the column (upstream must be listed)
+npx wrangler d1 execute octools-stats --remote --command "SELECT name FROM pragma_table_info('tools_stats')"
+# 4. Deploy
+npx wrangler deploy --dry-run --outdir /tmp/w
+npx wrangler deploy
+curl -s https://api.octools.net/health                    # "version":"1.5.0"
+# 5. Re-seed the tools whose catalog entry has spec.upstream (none before the first
+#    packaged upstream project); any seed from now on sends it
+DRY_RUN=1 TOOL=<tool-id> CATALOG_PATH=../oct-storefront/catalog/community.yaml node seed.js
+ADMIN_TOKEN=<admin token> TOOL=<tool-id> CATALOG_PATH=../oct-storefront/catalog/community.yaml node seed.js
+curl -s https://api.octools.net/v1/catalog                # upstream on that tool
+# rollback if needed: npx wrangler d1 time-travel restore octools-stats --bookmark=<bookmark>
+```
+
+v8 only adds a nullable column, so the 1.4 worker keeps working on it: if step 4 goes wrong, redeploy 1.4 without restoring the database. **Before rolling forward to 1.5 again:** 1.4 never touches `upstream`, so a tool whose `spec.upstream` was removed or changed while 1.4 was live keeps its old value. If anything was seeded while 1.4 was live, re-seed every tool (no `TOOL`) once 1.5 is back.
 
 ## Related repositories
 

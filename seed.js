@@ -9,10 +9,13 @@
  *
  * Reads the multi-doc YAML, extracts spec.versions[] from each CommunityTool,
  * and POSTs each version row to the OCTools Stats API. A row's deployURL and deploySHA256
- * are sent as deployUrl and deploySha256 (the API needs schema v7 for the sha).
+ * are sent as deployUrl and deploySha256 (the API needs schema v7 for the sha), and the
+ * tool's spec.upstream as upstream with every row (null when it has none; schema v8).
  *
- * A row whose sha the API doesn't echo back (a worker older than 1.4 drops it) counts as
- * failed, so the run exits 1 instead of reporting success.
+ * A row whose sha or upstream the API doesn't echo back (a worker older than 1.4 drops the
+ * sha, older than 1.5 the upstream) counts as failed, so the run exits 1 instead of
+ * reporting success. A row the API refuses (400, for example an upstream with an http URL)
+ * fails the same way; the API writes nothing for it.
  *
  * Refuses (exit 2, nothing written) when a row to seed carries an inline deployYAML: the
  * API has no such field, so storefronts syncing it would install the row's deployURL (or
@@ -31,6 +34,18 @@ const DRY_RUN = !!process.env.DRY_RUN;
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * spec.upstream as the worker stores and echoes it: the three keys in a fixed order, the
+ * author trimmed. Used only to compare the echo with what was sent; the catalog's value
+ * itself is sent, so the worker checks it as written. null when the tool has none.
+ */
+function upstreamKey(up) {
+  if (up === null || up === undefined) return 'null';
+  if (typeof up !== 'object' || Array.isArray(up)) return JSON.stringify(up);
+  const { git, author, issues, ...rest } = up;
+  return JSON.stringify({ git, author: typeof author === 'string' ? author.trim() : author, issues, ...rest });
 }
 
 /** "<tool> <version>" of each row to seed (TOOL, when set) that has a non-blank deployYAML. */
@@ -73,6 +88,9 @@ async function main() {
     const git = doc.spec?.git || null;
     // spec.security is sent with every row: an object sets it, null clears it.
     const security = doc.spec?.security && typeof doc.spec.security === 'object' ? doc.spec.security : null;
+    // spec.upstream likewise (worker 1.5+): sent as the catalog has it, so the worker checks
+    // the real value (400 when invalid); null clears a stale one.
+    const upstream = doc.spec?.upstream ?? null;
 
     if (ONLY_TOOL && toolId !== ONLY_TOOL) continue;
     if (!toolId || versions.length === 0) {
@@ -107,10 +125,11 @@ async function main() {
         security,
         minStorefront: v.minStorefront ? String(v.minStorefront) : null,
         versionSecurity: v.security && typeof v.security === 'object' ? v.security : null,
+        upstream,
       };
 
       if (DRY_RUN) {
-        console.log(`  (dry run) ${JSON.stringify({ toolId, version: payload.version, openshift: payload.openshift, image: payload.image, gitRef: payload.gitRef, deployUrl: payload.deployUrl, deploySha256: payload.deploySha256, minStorefront: payload.minStorefront, security: security ? 'declared' : 'none' })}`);
+        console.log(`  (dry run) ${JSON.stringify({ toolId, version: payload.version, openshift: payload.openshift, image: payload.image, gitRef: payload.gitRef, deployUrl: payload.deployUrl, deploySha256: payload.deploySha256, minStorefront: payload.minStorefront, security: security ? 'declared' : 'none', upstream })}`);
         continue;
       }
 
@@ -131,9 +150,16 @@ async function main() {
         // The worker (1.4+) echoes the stored sha. An older worker drops the field and still
         // answers 200, so a missing or different sha counts as a failure (exit 1).
         const storedSha = res.ok ? (body.deploySha256 ?? null) : null;
+        // Likewise upstream (1.5+): the stored spec.upstream, null when the tool has none.
+        // A 1.4 worker drops it, so a tool with an upstream fails; one without has nothing
+        // to store and passes, as a row without a sha does.
+        const storedUpstream = res.ok ? upstreamKey(body.upstream) : 'null';
         if (res.ok && storedSha !== payload.deploySha256) {
           failed++;
           console.error(`  ✗ ${payload.version} ocp${payload.openshift}: sent deploySha256 ${payload.deploySha256}, the API stored ${storedSha} (is the worker older than 1.4?)`);
+        } else if (res.ok && storedUpstream !== upstreamKey(payload.upstream)) {
+          failed++;
+          console.error(`  ✗ ${payload.version} ocp${payload.openshift}: sent upstream ${upstreamKey(payload.upstream)}, the API stored ${storedUpstream} (is the worker older than 1.5?)`);
         } else if (res.ok) {
           success++;
           console.log(`  ✓ ${payload.version} ocp${payload.openshift}`);
