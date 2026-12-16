@@ -42,6 +42,18 @@ An object sets it, `null` clears it, and omitting the field leaves it unchanged,
 
 **Writes from storefronts are accepted only for known tools:** a `toolId` must be a DNS-1123 name with at least one published version row, otherwise downloads and ratings get 404. Seed a new tool's rows before announcing it, or its first downloads won't count (storefronts ignore the error).
 
+## Adding a catalog field
+
+Storefronts install from `/v1/catalog`, not from the storefront repository, and this API serves only what it stores: a catalog field it doesn't carry is dropped, or replaced by a default, without an error anywhere. Until 1.6 every tool's `consolePlugin` was its id, which went unnoticed until the first tool whose plugin has another name; storefronts then created a ConsolePlugin the console refused. So when the catalog gains a field the storefront reads, or a tool is the first to use one differently, change these together:
+
+1. A schema file `schema-v<N>.sql` (additive: the previous worker must still run on it, so a rollback needs no migration).
+2. `POST /v1/versions`: validate the field and answer 400 before any write; a value sets it, `null` clears it, omitting it keeps it; echo the stored value in the response.
+3. `/v1/catalog`: serve it, checked again on read, with the old behaviour as the fallback when nothing is stored.
+4. `seed.js`: send it with every row and fail the row when the API doesn't echo it back (an older worker).
+5. oct-storefront `scripts/check-api.ts`: compare the API with the catalog, as a note below the new worker version and a failure from it.
+
+Apply the schema, deploy the worker, and only then seed the tools that use the field. Afterwards install one of them from a storefront on a test cluster before anyone is told it is live.
+
 ## Publishing a release (seeding)
 
 Run after the storefront PR that adds the rows is merged, against the storefront's `catalog/community.yaml`:
