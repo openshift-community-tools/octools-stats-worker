@@ -9,13 +9,16 @@
  *
  * Reads the multi-doc YAML, extracts spec.versions[] from each CommunityTool,
  * and POSTs each version row to the OCTools Stats API. A row's deployURL and deploySHA256
- * are sent as deployUrl and deploySha256 (the API needs schema v7 for the sha), and the
- * tool's spec.upstream as upstream with every row (null when it has none; schema v8).
+ * are sent as deployUrl and deploySha256 (the API needs schema v7 for the sha), the tool's
+ * spec.upstream as upstream with every row (null when it has none; schema v8), and its
+ * spec.consolePlugin as consolePlugin with every row (null when it has none; schema v9).
  *
  * A row whose sha or upstream the API doesn't echo back (a worker older than 1.4 drops the
  * sha, older than 1.5 the upstream) counts as failed, so the run exits 1 instead of
- * reporting success. A row the API refuses (400, for example an upstream with an http URL)
- * fails the same way; the API writes nothing for it.
+ * reporting success. consolePlugin likewise, except against a worker older than 1.6 (no
+ * consolePlugin in its answer) when the name is the tool id or null: those workers serve
+ * the id, which is then right. A row the API refuses (400, for example an upstream with an
+ * http URL or a consolePlugin with capitals) fails the same way; the API writes nothing for it.
  *
  * Refuses (exit 2, nothing written) when a row to seed carries an inline deployYAML: the
  * API has no such field, so storefronts syncing it would install the row's deployURL (or
@@ -91,6 +94,10 @@ async function main() {
     // spec.upstream likewise (worker 1.5+): sent as the catalog has it, so the worker checks
     // the real value (400 when invalid); null clears a stale one.
     const upstream = doc.spec?.upstream ?? null;
+    // spec.consolePlugin likewise (worker 1.6+): the name storefronts create and enable for
+    // the plugin. Sent as the catalog has it (the worker refuses anything but a Kubernetes
+    // name); null when the catalog has none, and the API then serves the tool id.
+    const consolePlugin = doc.spec?.consolePlugin ?? null;
 
     if (ONLY_TOOL && toolId !== ONLY_TOOL) continue;
     if (!toolId || versions.length === 0) {
@@ -126,10 +133,11 @@ async function main() {
         minStorefront: v.minStorefront ? String(v.minStorefront) : null,
         versionSecurity: v.security && typeof v.security === 'object' ? v.security : null,
         upstream,
+        consolePlugin,
       };
 
       if (DRY_RUN) {
-        console.log(`  (dry run) ${JSON.stringify({ toolId, version: payload.version, openshift: payload.openshift, image: payload.image, gitRef: payload.gitRef, deployUrl: payload.deployUrl, deploySha256: payload.deploySha256, minStorefront: payload.minStorefront, security: security ? 'declared' : 'none', upstream })}`);
+        console.log(`  (dry run) ${JSON.stringify({ toolId, version: payload.version, openshift: payload.openshift, image: payload.image, gitRef: payload.gitRef, deployUrl: payload.deployUrl, deploySha256: payload.deploySha256, minStorefront: payload.minStorefront, security: security ? 'declared' : 'none', upstream, consolePlugin })}`);
         continue;
       }
 
@@ -154,12 +162,25 @@ async function main() {
         // A 1.4 worker drops it, so a tool with an upstream fails; one without has nothing
         // to store and passes, as a row without a sha does.
         const storedUpstream = res.ok ? upstreamKey(body.upstream) : 'null';
+        // Likewise consolePlugin (1.6+): the stored name, null when none is stored. A 1.6
+        // worker always answers with the field, and it must be what was sent. An older one
+        // leaves it out and serves the tool id: fine when that is the name (or none was
+        // given), a failure otherwise, since its storefronts would enable the wrong plugin.
+        const pluginEchoed = res.ok && body !== null && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, 'consolePlugin');
+        const pluginOk = pluginEchoed
+          ? body.consolePlugin === payload.consolePlugin
+          : payload.consolePlugin === null || payload.consolePlugin === toolId;
         if (res.ok && storedSha !== payload.deploySha256) {
           failed++;
           console.error(`  ✗ ${payload.version} ocp${payload.openshift}: sent deploySha256 ${payload.deploySha256}, the API stored ${storedSha} (is the worker older than 1.4?)`);
         } else if (res.ok && storedUpstream !== upstreamKey(payload.upstream)) {
           failed++;
           console.error(`  ✗ ${payload.version} ocp${payload.openshift}: sent upstream ${upstreamKey(payload.upstream)}, the API stored ${storedUpstream} (is the worker older than 1.5?)`);
+        } else if (res.ok && !pluginOk) {
+          failed++;
+          console.error(pluginEchoed
+            ? `  ✗ ${payload.version} ocp${payload.openshift}: sent consolePlugin ${JSON.stringify(payload.consolePlugin)}, the API stored ${JSON.stringify(body.consolePlugin)}`
+            : `  ✗ ${payload.version} ocp${payload.openshift}: sent consolePlugin ${JSON.stringify(payload.consolePlugin)}, the API didn't store it and serves ${JSON.stringify(toolId)} (is the worker older than 1.6?)`);
         } else if (res.ok) {
           success++;
           console.log(`  ✓ ${payload.version} ocp${payload.openshift}`);
