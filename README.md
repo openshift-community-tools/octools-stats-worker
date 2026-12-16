@@ -16,7 +16,7 @@ Cloudflare Worker behind **https://api.octools.net**: the public catalog API for
 | POST | `/v1/stats/download` | none, rate-limited | Count an install (storefront Add; known tools only). With `clusterHash` (storefront 1.6.1+) each cluster counts once per tool; without it every call counts |
 | POST / DELETE | `/v1/stats/rating` | none, rate-limited | Upsert / remove a rating (deduped by cluster hash; known tools only) |
 
-Version rows are keyed by `(toolId, version, openshift)`: **one row per OpenShift minor**, `openshift` is a single string and `image` is that minor's combined tag (a packaged upstream project's rows name the upstream plugin image pinned, `registry/repo:tag@sha256:<digest>`). Optional fields: `channel`, `gitRef`, `deployUrl`, `deploySha256` (see below), `minStorefront` (semver), `versionSecurity` (the row's `versions[].security`; like `security`, an object sets it, `null` clears it, omitting it leaves it unchanged), tile metadata (`category`, `description`, `displayName`, `href`, `icon`, `git`), `security` (the tool's `spec.security`; an object sets it, `null` clears it, omitting it leaves it unchanged) and `upstream` (the tool's `spec.upstream`, see below). Declarations are capped at 16 KB. `/v1/catalog` returns `security` and `upstream` per tool and `minStorefront` / `security` per version; storefronts older than 1.6 ignore `security` and `minStorefront`, older than 1.9 `upstream`.
+Version rows are keyed by `(toolId, version, openshift)`: **one row per OpenShift minor**, `openshift` is a single string and `image` is that minor's combined tag (a packaged upstream project's rows name the upstream plugin image pinned, `registry/repo:tag@sha256:<digest>`). Optional fields: `channel`, `gitRef`, `deployUrl`, `deploySha256` (see below), `minStorefront` (semver), `versionSecurity` (the row's `versions[].security`; like `security`, an object sets it, `null` clears it, omitting it leaves it unchanged), tile metadata (`category`, `description`, `displayName`, `href`, `icon`, `git`), `security` (the tool's `spec.security`; an object sets it, `null` clears it, omitting it leaves it unchanged), `upstream` (the tool's `spec.upstream`, see below) and `consolePlugin` (the tool's `spec.consolePlugin`, see below). Declarations are capped at 16 KB. `/v1/catalog` returns `consolePlugin`, `security` and `upstream` per tool and `minStorefront` / `security` per version; storefronts older than 1.6 ignore `security` and `minStorefront`, older than 1.9 `upstream`.
 
 **`deploySha256` (schema v7, worker 1.4)** is the sha256 of the bytes at the row's `deployUrl`, so a storefront can refuse a manifest that changed after the catalog was checked:
 - a 64-character **lowercase** hex string sets it; `null` clears it; any other value (uppercase, empty string, wrong length, non-string) gets 400, and so does a sha without a `deployUrl`;
@@ -33,6 +33,13 @@ The POST response echoes the stored value as `deploySha256`.
 
 An object sets it, `null` clears it, and omitting the field leaves it unchanged, as for `security`; `seed.js` always sends it. An invalid value gets 400 before anything is written, so the row isn't stored either. The POST response echoes the stored value as `upstream` (`null` when the tool has none), whether or not the request sent one. `/v1/catalog` emits `upstream` only for tools that have one, and checks the stored value again, so a value written to D1 by hand that the storefront would drop is never served. Storefronts treat it as display-only: they show it only for catalog tools, and `yarn check-api` in the storefront compares it with the catalog.
 
+**`consolePlugin` (schema v9, worker 1.6)** is the tool's `spec.consolePlugin`: the name storefronts give the tool's ConsolePlugin (and, for a plugin-only tool, its Namespace and Deployment) and enable in the console. The console loads a plugin only under the name its own manifest has, so a wrong name leaves the tool installed but refused ("Plugin ... is not allowed to be loaded"). Storefronts take it from `/v1/catalog` for public-only tools, and in place of their bundled value for the others. It is stored per tool (`tools_stats.console_plugin`):
+- a lowercase RFC 1123 label: 1 to 63 characters, `[a-z0-9]([-a-z0-9]*[a-z0-9])?`, taken as sent (not trimmed). Capitals, `_`, `.`, spaces (also leading or trailing), a newline, non-ASCII characters, a leading or trailing `-`, 64 characters or more, `""` and non-strings get 400 before anything is written, so the row isn't stored either;
+- a name sets it, `null` clears it, and omitting the field leaves it unchanged, as for `upstream`; `seed.js` always sends it;
+- the POST response echoes the stored value as `consolePlugin` (`null` when none is stored), whether or not the request sent one.
+
+`/v1/catalog` emits the stored name, checked again (a value written to D1 by hand that isn't a valid name is never served), and **the tool id when none is stored**. Every worker before 1.6 served the id, so tools whose plugin is named after the tool (all of them before `oct-resource-relationships`) are unchanged without a re-seed. `yarn check-api` in the storefront compares it with the catalog (`metadata.name` when the catalog sets none).
+
 **Writes from storefronts are accepted only for known tools:** a `toolId` must be a DNS-1123 name with at least one published version row, otherwise downloads and ratings get 404. Seed a new tool's rows before announcing it, or its first downloads won't count (storefronts ignore the error).
 
 ## Publishing a release (seeding)
@@ -46,7 +53,7 @@ curl -s https://api.octools.net/v1/versions/<tool-id>
 ```
 
 - `TOOL` limits the run to one tool; without it every catalog row is upserted (idempotent).
-- Catalog rows listing several minors are posted as one row per minor; the catalog's `deployURL` is sent as `deployUrl` and its `deploySHA256` as `deploySha256` (`null` when the row has none, which clears a stale one). The tool's `spec.upstream` is sent with every row as `upstream`, as the catalog has it (`null` when it has none, which clears a stale one). The dry run prints all three. A row whose sha or upstream the API doesn't echo back counts as failed (exit 1): a worker older than 1.4 answers 200 but drops the sha, and one older than 1.5 drops the upstream (a tool without an upstream has nothing to lose and passes). A row the API refuses, for example an upstream with an `http:` URL, fails with the API's message, and nothing is written for it.
+- Catalog rows listing several minors are posted as one row per minor; the catalog's `deployURL` is sent as `deployUrl` and its `deploySHA256` as `deploySha256` (`null` when the row has none, which clears a stale one). The tool's `spec.upstream` is sent with every row as `upstream`, as the catalog has it (`null` when it has none, which clears a stale one), and its `spec.consolePlugin` as `consolePlugin` (likewise; `null` makes the API serve the id). The dry run prints all four. A row whose sha or upstream the API doesn't echo back counts as failed (exit 1): a worker older than 1.4 answers 200 but drops the sha, and one older than 1.5 drops the upstream (a tool without an upstream has nothing to lose and passes). `consolePlugin` likewise: a 1.6 worker always echoes it and it must be what was sent; a worker older than 1.6 leaves it out and serves the id, so there the row passes only when the catalog's name is the tool id (or unset), and fails otherwise ("is the worker older than 1.6?"). A row the API refuses, for example an upstream with an `http:` URL or a `consolePlugin` with capitals, fails with the API's message, and nothing is written for it.
 - Rows with an inline `deployYAML` are refused (exit 2, nothing written): the API can't carry it.
 - Use `curl` to check results: Cloudflare rejects some default client user agents (Python `urllib` gets 403).
 
@@ -80,7 +87,7 @@ Nothing here touches production:
 ```bash
 npm ci
 # In order: a plain glob sorts schema-v2.sql before schema.sql.
-for f in schema.sql schema-v2.sql schema-v3.sql schema-v4.sql schema-v5.sql schema-v6.sql schema-v7.sql schema-v8.sql; do npx wrangler d1 execute octools-stats --local --file=$f; done
+for f in schema.sql schema-v2.sql schema-v3.sql schema-v4.sql schema-v5.sql schema-v6.sql schema-v7.sql schema-v8.sql schema-v9.sql; do npx wrangler d1 execute octools-stats --local --file=$f; done
 npx wrangler dev --local --var ADMIN_TOKEN:local-test-token
 curl -s localhost:8787/health
 ```
@@ -117,6 +124,19 @@ There is no test harness. Changes to `POST /v1/versions` and the version fields 
 | Seed a tool whose `spec.upstream.issues` is `http://...` | every row fails with the API's 400 message, exit 1; the stored upstream is unchanged |
 | The new `seed.js` against a 1.4 worker | tools without `spec.upstream` succeed; a tool with one fails every row ("is the worker older than 1.5?"), exit 1 |
 | The storefront's `apiProblems` (`scripts/check-api.ts`) on the local `/v1/catalog` after a full seed | no problems: the storefront parses the served upstream as the catalog's |
+| `consolePlugin` `"resource-relationships"`; also `"a"`, 63 characters, `"0-9"` | 200, the response echoes it; `/v1/catalog` emits it as the tool's `consolePlugin` |
+| Same tool again, `consolePlugin` omitted | kept, and echoed |
+| `consolePlugin` with capitals (`Resource-Relationships`), `_`, `.`, `/`, `:`, a space inside, a leading or trailing space or newline, a YAML-looking `"x\nnamespace: kube-system"`, non-ASCII (`résumé`, a fullwidth digit, U+200B), a leading or trailing `-`, `"-"`, 64 characters, `""`, a number, `0`, an object, an array, `true`, `false` | 400, nothing written (a row with a new version isn't stored, a valid `upstream` in the same request isn't either, the stored name is unchanged; for a tool not seen before, no `tools_stats` or `tool_versions` row) |
+| `consolePlugin: null` | cleared: echoed as `null`, `/v1/catalog` emits the tool id; a later row without the field echoes `null` |
+| A tool never given one, or with version rows only (no `tools_stats` row) | `/v1/catalog` emits the tool id; the POST echoes `null` |
+| A `console_plugin` written to D1 by hand that isn't a valid name (capitals, a space, `''`, a newline, 64 characters) | `/v1/catalog` emits the tool id |
+| `consolePlugin` invalid, no admin token | 401 (auth first) |
+| `DRY_RUN=1 TOOL=oct-resource-relationships` on the storefront catalog | every row prints `"consolePlugin":"resource-relationships"` (the id for tools named after their plugin) |
+| `seed.js` (no `TOOL`) against this worker | all rows succeed; `/v1/catalog` serves every tool's `spec.consolePlugin` (`resource-relationships` for `oct-resource-relationships`, the id for the others) |
+| The previous `seed.js` (no `consolePlugin`) for any tool against this worker | all rows succeed; the stored name is kept |
+| Re-seed a tool from a catalog without `spec.consolePlugin`, then from one with an invalid name | the first clears it (`/v1/catalog` emits the id); the second fails every row with the API's 400 message, exit 1, nothing changed |
+| The new `seed.js` against a 1.5 worker | tools whose `spec.consolePlugin` is their id (or unset) succeed; `oct-resource-relationships` fails every row ("is the worker older than 1.6?"), exit 1 |
+| The storefront's `apiProblems` on the local `/v1/catalog` after a full seed, with `apiVersion` `1.6.0` | no problems (on a 1.5 worker's catalog: a note for `oct-resource-relationships` as 1.5.0, a problem as 1.6.0) |
 
 ## Deploying
 
@@ -130,7 +150,7 @@ npx wrangler deploy
 
 ### Database migrations
 
-Schema files are applied in order: `schema.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql` (v4 adds the tile metadata columns `/v1/catalog` selects), `schema-v5.sql` (v5 adds the security and `min_storefront` columns that worker 1.2 selects), `schema-v6.sql` (v6 adds the `installs` table worker 1.3 uses to count each cluster once), `schema-v7.sql` (v7 adds `tool_versions.deploy_sha256`, which worker 1.4 selects), `schema-v8.sql` (v8 adds `tools_stats.upstream`, which worker 1.5 selects). **Apply a migration before deploying code that needs it**, and record a restore point first:
+Schema files are applied in order: `schema.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql` (v4 adds the tile metadata columns `/v1/catalog` selects), `schema-v5.sql` (v5 adds the security and `min_storefront` columns that worker 1.2 selects), `schema-v6.sql` (v6 adds the `installs` table worker 1.3 uses to count each cluster once), `schema-v7.sql` (v7 adds `tool_versions.deploy_sha256`, which worker 1.4 selects), `schema-v8.sql` (v8 adds `tools_stats.upstream`, which worker 1.5 selects), `schema-v9.sql` (v9 adds `tools_stats.console_plugin`, which worker 1.6 selects). **Apply a migration before deploying code that needs it**, and record a restore point first:
 
 ```bash
 npx wrangler d1 time-travel info octools-stats            # note the bookmark
@@ -189,6 +209,33 @@ curl -s https://api.octools.net/v1/catalog                # upstream on that too
 ```
 
 v8 only adds a nullable column, so the 1.4 worker keeps working on it: if step 4 goes wrong, redeploy 1.4 without restoring the database. **Before rolling forward to 1.5 again:** 1.4 never touches `upstream`, so a tool whose `spec.upstream` was removed or changed while 1.4 was live keeps its old value. If anything was seeded while 1.4 was live, re-seed every tool (no `TOOL`) once 1.5 is back.
+
+#### Releasing v9 (worker 1.6, `consolePlugin`)
+
+Worker 1.6 selects `tools_stats.console_plugin`, so `/v1/catalog` and `POST /v1/versions` fail until v9 is applied (installed storefronts sync from `/v1/catalog`). Apply v9 first:
+
+```bash
+# 1. Restore point
+npx wrangler d1 time-travel info octools-stats            # note the bookmark
+# 2. Apply v9
+npx wrangler d1 execute octools-stats --remote --file schema-v9.sql
+# 3. Verify the column (console_plugin must be listed)
+npx wrangler d1 execute octools-stats --remote --command "SELECT name FROM pragma_table_info('tools_stats')"
+# 4. Deploy
+npx wrangler deploy --dry-run --outdir /tmp/w
+npx wrangler deploy
+curl -s https://api.octools.net/health                    # "version":"1.6.0"
+curl -s https://api.octools.net/v1/catalog                # every tool still listed, consolePlugin = id
+# 5. Re-seed the tools whose spec.consolePlugin differs from metadata.name (the first:
+#    oct-resource-relationships, plugin resource-relationships); the others are served
+#    their id, which is their name, and any later seed sends the field
+DRY_RUN=1 TOOL=oct-resource-relationships CATALOG_PATH=../oct-storefront/catalog/community.yaml node seed.js
+ADMIN_TOKEN=<admin token> TOOL=oct-resource-relationships CATALOG_PATH=../oct-storefront/catalog/community.yaml node seed.js
+curl -s https://api.octools.net/v1/catalog                # consolePlugin: resource-relationships on that tool
+# rollback if needed: npx wrangler d1 time-travel restore octools-stats --bookmark=<bookmark>
+```
+
+v9 only adds a nullable column, so the 1.5 worker keeps working on it: if step 4 goes wrong, redeploy 1.5 without restoring the database (it serves every tool's id again, which breaks the plugin of `oct-resource-relationships` as before). **Before rolling forward to 1.6 again:** 1.5 never touches `console_plugin`, so a tool whose `spec.consolePlugin` changed while 1.5 was live keeps its old name. If anything was seeded while 1.5 was live, re-seed every tool (no `TOOL`) once 1.6 is back.
 
 ## Related repositories
 

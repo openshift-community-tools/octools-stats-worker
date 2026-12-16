@@ -1,0 +1,11 @@
+-- v9: each tool's real console plugin name in the public catalog.
+--   tools_stats.console_plugin  spec.consolePlugin: the name storefronts give the tool's
+--                               ConsolePlugin (and, for a plugin-only tool, its Namespace and
+--                               Deployment) and enable in the console. NULL = the tool id.
+--                               The worker accepts only a lowercase RFC 1123 label on POST
+--                               (1-63 characters, [a-z0-9]([-a-z0-9]*[a-z0-9])?).
+-- /v1/catalog emits it per tool as consolePlugin, falling back to the id when it is NULL (what
+-- every worker before 1.6 served), so existing rows need no re-seed while their plugin name is
+-- their id. Re-seed the tools whose spec.consolePlugin differs from metadata.name.
+-- Apply before deploying the v1.6 worker (it selects the column).
+ALTER TABLE tools_stats ADD COLUMN console_plugin TEXT;

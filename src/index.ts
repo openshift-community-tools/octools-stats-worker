@@ -58,6 +58,13 @@ const SHA256_RE = /^[a-f0-9]{64}$/i;
 const DEPLOY_SHA256_RE = /^[a-f0-9]{64}$/;
 /** Catalog ids are Kubernetes names (DNS-1123 labels), e.g. oct-baremetal. */
 const TOOL_ID_RE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+/**
+ * spec.consolePlugin: a lowercase RFC 1123 label of 1 to 63 characters. Storefronts name the
+ * ConsolePlugin after it, and a plugin-only tool's Namespace and Deployment too, and enable
+ * it in the console, so nothing else is ever stored or served.
+ */
+const CONSOLE_PLUGIN_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const CONSOLE_PLUGIN_MAX = 63;
 const SEMVER_RE = /^v?\d+\.\d+\.\d+$/;
 /** Same cap the storefront applies to unknown declaration keys. */
 const SECURITY_MAX_BYTES = 16 * 1024;
@@ -136,6 +143,32 @@ function storedUpstream(text: string | null | undefined): { git: string; author:
   if (v === undefined) return undefined;
   const up = checkUpstream(v);
   return 'error' in up ? undefined : up;
+}
+
+const isConsolePlugin = (v: unknown): v is string =>
+  typeof v === 'string' && v.length <= CONSOLE_PLUGIN_MAX && CONSOLE_PLUGIN_RE.test(v);
+
+/**
+ * spec.consolePlugin from seed.js: undefined when absent (keep the stored value), null to
+ * clear (the API then serves the tool id), the name, or the message for a 400. The value is
+ * taken as sent, not trimmed: a name with spaces is refused, not repaired.
+ */
+function consolePluginValue(v: unknown): string | null | undefined | { error: string } {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!isConsolePlugin(v)) {
+    return { error: `consolePlugin must be a Kubernetes name (1 to ${CONSOLE_PLUGIN_MAX} lowercase letters, digits and '-', starting and ending with a letter or digit) or null` };
+  }
+  return v;
+}
+
+/**
+ * The console plugin name /v1/catalog serves for a tool: the stored one, checked again so a
+ * value written to D1 by hand is never served unless it is a valid name, else the tool id
+ * (what workers before 1.6 always served, and right for every tool whose plugin is its id).
+ */
+function servedConsolePlugin(id: string, stored: string | null | undefined): string {
+  return isConsolePlugin(stored) ? stored : id;
 }
 
 /** True when toolId is well-formed and has at least one published version row. */
@@ -339,8 +372,8 @@ interface VersionEntry {
  */
 async function handleGetCatalog(db: D1Database): Promise<Response> {
   const statsRows = await db
-    .prepare('SELECT tool_id, downloads, category, description, display_name, href, icon, git, security, upstream FROM tools_stats')
-    .all<{ tool_id: string; downloads: number; category: string | null; description: string | null; display_name: string | null; href: string | null; icon: string | null; git: string | null; security: string | null; upstream: string | null }>();
+    .prepare('SELECT tool_id, downloads, category, description, display_name, href, icon, git, security, upstream, console_plugin FROM tools_stats')
+    .all<{ tool_id: string; downloads: number; category: string | null; description: string | null; display_name: string | null; href: string | null; icon: string | null; git: string | null; security: string | null; upstream: string | null; console_plugin: string | null }>();
 
   const ratingRows = await db
     .prepare(
@@ -369,6 +402,8 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
     security?: unknown;
     /** spec.upstream: a packaged upstream project's repository, author and issues URL. */
     upstream?: { git: string; author: string; issues: string };
+    /** spec.consolePlugin as stored (null or absent: the tool id is served). */
+    consolePlugin?: string | null;
   }
   const toolMap = new Map<string, CatalogToolEntry>();
   for (const row of statsRows.results) {
@@ -382,6 +417,7 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
       git: row.git || null,
       security: parseJsonColumn(row.security),
       upstream: storedUpstream(row.upstream),
+      consolePlugin: row.console_plugin,
     });
   }
   for (const row of ratingRows.results) {
@@ -450,7 +486,8 @@ async function handleGetCatalog(db: D1Database): Promise<Response> {
 
     return {
       id,
-      consolePlugin: id,
+      // spec.consolePlugin: the name storefronts create and enable for the tool's plugin.
+      consolePlugin: servedConsolePlugin(id, data.consolePlugin),
       ...(data.category ? { category: data.category } : {}),
       ...(data.description ? { description: data.description } : {}),
       ...(data.displayName ? { displayName: data.displayName } : {}),
@@ -694,6 +731,8 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
     versionSecurity?: unknown;
     /** spec.upstream of the tool ({ git, author, issues }), or null to clear it. */
     upstream?: unknown;
+    /** spec.consolePlugin of the tool (a Kubernetes name), or null to clear it. */
+    consolePlugin?: unknown;
   }>(request, [
     'toolId', 'version', 'channel', 'openshift', 'image', 'gitRef', 'deployUrl',
     'category', 'description', 'displayName', 'href', 'icon', 'git', 'minStorefront',
@@ -718,6 +757,7 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   const versionSecurity = securityJson(body.versionSecurity);
   const deploySha256 = deploySha256Value(body.deploySha256);
   const upstream = upstreamJson(body.upstream);
+  const consolePlugin = consolePluginValue(body.consolePlugin);
 
   if (!toolId || !TOOL_ID_RE.test(toolId)) {
     return errorResponse(400, 'Missing or invalid toolId (a DNS-1123 name such as oct-my-tool)');
@@ -731,6 +771,9 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
   // Checked before anything is written, like every field: an invalid upstream changes nothing.
   if (upstream && typeof upstream === 'object') {
     return errorResponse(400, upstream.error);
+  }
+  if (consolePlugin && typeof consolePlugin === 'object') {
+    return errorResponse(400, consolePlugin.error);
   }
   if (deploySha256 && typeof deploySha256 === 'object') {
     return errorResponse(400, deploySha256.error);
@@ -803,6 +846,24 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
     upstreamText = row?.upstream ?? null;
   }
 
+  // spec.consolePlugin likewise: a name sets it, null clears it (the API then serves the tool
+  // id), omitting it leaves it alone, and the stored value is echoed either way.
+  let consolePluginText: string | null;
+  if (consolePlugin !== undefined) {
+    const row = await db
+      .prepare(
+        `INSERT INTO tools_stats (tool_id, downloads, console_plugin) VALUES (?, 0, ?)
+         ON CONFLICT(tool_id) DO UPDATE SET console_plugin = excluded.console_plugin
+         RETURNING console_plugin`
+      )
+      .bind(toolId, consolePlugin as string | null)
+      .first<{ console_plugin: string | null }>();
+    consolePluginText = row?.console_plugin ?? null;
+  } else {
+    const row = await db.prepare('SELECT console_plugin FROM tools_stats WHERE tool_id = ?').bind(toolId).first<{ console_plugin: string | null }>();
+    consolePluginText = row?.console_plugin ?? null;
+  }
+
   const hasMetadata = category || description || displayName || href || icon || git;
   if (hasMetadata) {
     await db
@@ -821,13 +882,15 @@ async function handlePostVersion(request: Request, db: D1Database, env: Env, ip:
       .run();
   }
 
-  // deploySha256 and upstream are the values now stored, so seed.js can tell they were
-  // kept (and that it isn't talking to an older worker, which drops the fields: 1.4 for
-  // the sha, 1.5 for upstream). upstream is null when the tool has none.
+  // deploySha256, upstream and consolePlugin are the values now stored, so seed.js can tell
+  // they were kept (and that it isn't talking to an older worker, which drops the fields: 1.4
+  // for the sha, 1.5 for upstream, 1.6 for consolePlugin). upstream is null when the tool has
+  // none; consolePlugin is null when none is stored (the catalog then serves the tool id).
   return json({
     ok: true, toolId, version, openshift,
     deploySha256: stored?.deploy_sha256 ?? null,
     upstream: storedUpstream(upstreamText) ?? null,
+    consolePlugin: consolePluginText,
   });
 }
 
@@ -856,7 +919,7 @@ export default {
 
     // Health check
     if (pathname === '/health' && method === 'GET') {
-      return json({ ok: true, version: '1.5.0' });
+      return json({ ok: true, version: '1.6.0' });
     }
 
     // GET stats (read-only, cached)
